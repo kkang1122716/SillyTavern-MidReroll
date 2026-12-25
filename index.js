@@ -91,6 +91,7 @@ const defaultSettings = Object.freeze({
     resultMode: 'swipe',      // continue result: swipe | overwrite
     replaceResult: 'overwrite', // replace result: overwrite | swipe
     buttonPlace: 'bar',       // bar | menu | both
+    dragOpen: 'auto',         // dragging text in the last reply: auto (open right away) | button | off
     apiMode: 'current',       // current | profile | custom
     profileId: '',
     customUrl: '',
@@ -139,6 +140,7 @@ function getSettings() {
         if (!Object.hasOwn(s.lightParts, k)) s.lightParts[k] = v;
     }
     if (!['full', 'light'].includes(s.replaceSend)) s.replaceSend = 'full';
+    if (!['auto', 'button', 'off'].includes(s.dragOpen)) s.dragOpen = 'auto';
     return s;
 }
 const save = () => ctx().saveSettingsDebounced();
@@ -224,16 +226,15 @@ function normWithIndex(s) {
     return { out, idx };
 }
 
-/** Finds a displayed snippet inside raw text, ignoring * _ and whitespace differences. Returns {start,end} or null. */
-function findInRaw(raw, needle, last = false) {
-    needle = String(needle ?? '');
-    const direct = last ? raw.lastIndexOf(needle) : raw.indexOf(needle);
-    if (needle && direct >= 0) return { start: direct, end: direct + needle.length };
-    const r = normWithIndex(raw), n = normWithIndex(needle.trim());
-    if (!n.out) return null;
-    const at = last ? r.out.lastIndexOf(n.out) : r.out.indexOf(n.out);
-    if (at < 0) return null;
-    return { start: r.idx[at], end: r.idx[at + n.out.length - 1] + 1 };
+/** Every place a displayed snippet occurs in raw text, ignoring * _ and whitespace differences. */
+function findAllInRaw(norm, snippet) {
+    const n = normWithIndex(String(snippet ?? '').trim()).out.trim();
+    const hits = [];
+    if (!n) return hits;
+    for (let at = norm.out.indexOf(n); at >= 0; at = norm.out.indexOf(n, at + 1)) {
+        hits.push({ at, to: at + n.length, start: norm.idx[at], end: norm.idx[at + n.length - 1] + 1 });
+    }
+    return hits;
 }
 
 function paraSeparator(raw) {
@@ -249,6 +250,18 @@ function snapToWord(raw, i, floor) {
 function snapToWordEnd(raw, i, ceil) {
     while (i < ceil && !/\s/.test(raw[i])) i++;
     return i;
+}
+
+/** Leaves out a * or " at the edge of a dragged range when its partner is outside, so the pair stays whole in the message. */
+function dropLoneMarks(raw, a, b) {
+    for (const mark of ['\\*+', '"']) {
+        const part = raw.slice(a, b);
+        if ((part.match(new RegExp(mark, 'g')) || []).length % 2 === 0) continue;
+        const tail = part.match(new RegExp(`${mark}[\\s\\p{P}]*$`, 'u')), head = part.match(new RegExp(`^\\s*${mark}`));
+        if (tail) b -= tail[0].length;
+        else if (head) a += head[0].length;
+    }
+    return { a, b };
 }
 
 /** {{name}} placeholders plus {{#name}}…{{/name}} blocks shown only when the value is non-empty. */
@@ -433,50 +446,96 @@ function announceResult(mesId, type) {
     else announceEdit(mesId);
 }
 
-// ---------- chat selection tracking (for "drag in chat, then press the button") ----------
-let lastChatSelection = null;
+// ---------- chat selection tracking (which part of a reply was dragged) ----------
+let lastChatSelection = null; // { chatId, mesId, text, before, frac, time }
+
+/** Remembers the text selected inside a message. Returns it, or null when nothing usable is selected. */
 function trackChatSelection() {
     const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || !sel.anchorNode) return;
-    const anchorEl = sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement;
-    const mesText = anchorEl?.closest?.('#chat .mes .mes_text');
-    if (!mesText) return;
-    const mesId = Number(mesText.closest('.mes')?.getAttribute('mesid'));
-    const range = sel.getRangeAt(0);
-    const head = document.createRange();
-    head.setStart(range.startContainer, range.startOffset);
-    head.setEnd(mesText, mesText.childNodes.length);
-    const tail = document.createRange();
-    tail.setStart(mesText, 0);
-    try { tail.setEnd(range.endContainer, range.endOffset); } catch { tail.setEnd(mesText, mesText.childNodes.length); }
-    const startText = head.toString().slice(0, 40);
-    const endText = mesText.contains(range.endContainer) ? tail.toString().slice(-40) : '';
-    if (Number.isFinite(mesId) && startText.trim()) lastChatSelection = { mesId, startText, endText, at: Date.now() };
+    if (!sel || sel.isCollapsed || !sel.rangeCount || !sel.anchorNode) return null;
+    // Either end may sit just outside the text (a drag that starts beside a line)
+    const mesText = [sel.anchorNode, sel.focusNode]
+        .map((n) => (n?.nodeType === 1 ? n : n?.parentElement)?.closest('#chat .mes .mes_text')).find(Boolean);
+    if (!mesText || mesText.querySelector('.edit_textarea')) return null;
+    const mesId = Number(mesText.closest('.mes').getAttribute('mesid'));
+    if (!Number.isInteger(mesId)) return null;
+    // A drag can run past the message on either side; keep only the part inside it
+    const whole = document.createRange();
+    whole.selectNodeContents(mesText);
+    const range = sel.getRangeAt(0).cloneRange();
+    if (range.compareBoundaryPoints(Range.START_TO_START, whole) < 0) range.setStart(whole.startContainer, whole.startOffset);
+    if (range.compareBoundaryPoints(Range.END_TO_END, whole) > 0) range.setEnd(whole.endContainer, whole.endOffset);
+    const text = range.toString();
+    if (!text.trim()) return null;
+    const head = whole.cloneRange();
+    head.setEnd(range.startContainer, range.startOffset);
+    const before = head.toString();
+    lastChatSelection = {
+        chatId: ctx().chatId, mesId, text,
+        before: before.slice(-60),
+        frac: before.length / Math.max(1, whole.toString().length),
+        time: Date.now(),
+    };
+    return lastChatSelection;
 }
+
+const SNIPPETS = [60, 30, 15, 8];
 
 /** Maps a chat selection onto raw offsets. Falls back to paragraph matching when the chat shows a translation. */
 function mapChatSelection(msg, raw, paras, sel) {
-    const start = findInRaw(raw, sel.startText);
-    if (start) {
-        const end = sel.endText ? findInRaw(raw.slice(start.start), sel.endText, true) : null;
-        return { a: snapToWord(raw, start.start, 0), b: end ? start.start + end.end : null, approx: false };
-    }
+    const lines = sel.text.split('\n').map((x) => x.trim()).filter(Boolean);
+    if (!lines.length) return null;
+    const norm = normWithIndex(raw);
     const dps = displayParas(msg);
+    // Same words can appear twice: prefer the spot with the same text in front of it, then the nearest one
+    const ctxBefore = normWithIndex(sel.before).out.trimEnd();
+    const sameBefore = (at) => {
+        let i = at, j = ctxBefore.length, n = 0;
+        while (i > 0 && norm.out[i - 1] === ' ') i--;
+        while (i > 0 && j > 0 && norm.out[i - 1] === ctxBefore[j - 1]) { i--; j--; n++; }
+        return n;
+    };
+    const near = sel.frac * norm.out.length;
+    const best = (hits, score) => hits.reduce((m, h) => { const v = score(h); return !m || v > m.v ? { h, v } : m; }, null)?.h ?? null;
+    // Short pieces are only trusted when the chat shows the original text
+    const translated = dps && String(msg.extra.display_text).trim() !== raw.trim();
+    const sizes = translated ? SNIPPETS.slice(0, 1) : SNIPPETS;
+    const pickStart = (snippet) => best(findAllInRaw(norm, snippet), (h) => sameBefore(h.at) - Math.abs(h.at - near) / (norm.out.length + 1));
+
+    const full = pickStart(sel.text);
+    if (full) return { a: snapToWord(raw, full.start, 0), b: full.end, approx: false };
+    let start = null;
+    for (const n of sizes) if (!start) start = pickStart(lines[0].slice(0, n));
+    if (start) {
+        const expect = start.at + normWithIndex(sel.text).out.trim().length;
+        const last = lines[lines.length - 1];
+        let end = null;
+        for (const n of sizes) {
+            if (!end) end = best(findAllInRaw(norm, last.slice(-n)).filter((h) => h.to > start.at), (h) => -Math.abs(h.to - expect));
+        }
+        return { a: snapToWord(raw, start.start, 0), b: end ? end.end : null, approx: false };
+    }
+
     if (!dps?.length) return null;
     const key = (t) => normWithIndex(String(t).replace(/["“”「」『』]/g, '')).out.trim();
-    const findPara = (snippet, fromEnd) => {
-        const lines = String(snippet).split('\n').map(key).filter(Boolean);
-        const k = (fromEnd ? lines[lines.length - 1]?.slice(-15) : lines[0]?.slice(0, 15)) ?? '';
-        if (!k) return -1;
-        return dps.findIndex((p) => key(p).includes(k));
+    const keys = dps.map(key);
+    const findPara = (line, fromEnd, from = 0) => {
+        const k = key(line);
+        for (let off = 0; off === 0 || off + 8 <= k.length; off += 8) {
+            const piece = fromEnd ? k.slice(Math.max(0, k.length - off - 15), k.length - off) : k.slice(off, off + 15);
+            if (!piece) return -1;
+            const at = keys.map((t, i) => i).filter((i) => i >= from && keys[i].includes(piece));
+            if (at.length) return at.reduce((m, i) => (Math.abs(i - sel.frac * keys.length) < Math.abs(m - sel.frac * keys.length) ? i : m));
+        }
+        return -1;
     };
     const toRaw = (i) => (dps.length === paras.length ? i : Math.round(i * (paras.length - 1) / Math.max(1, dps.length - 1)));
-    const si = findPara(sel.startText, false);
+    const si = findPara(lines[0], false);
     if (si < 0) return null;
-    const ei = sel.endText ? findPara(sel.endText, true) : -1;
+    const ei = lines.length > 1 ? findPara(lines[lines.length - 1], true, si) : si;
     const pa = paras[Math.min(paras.length - 1, toRaw(si))];
-    const pb = ei >= si ? paras[Math.min(paras.length - 1, toRaw(ei))] : null;
-    return { a: pa.start, b: pb ? pb.end : null, approx: true };
+    const pb = paras[Math.min(paras.length - 1, toRaw(Math.max(si, ei)))];
+    return { a: pa.start, b: pb.end, approx: true };
 }
 
 // ---------- remember the last run so "same spot, try again" is one click ----------
@@ -498,6 +557,7 @@ function seg(options, get, set) {
 }
 
 // ---------- main popup ----------
+let popupOpen = false;
 async function openPopup(mesId) {
     const c = ctx();
     const s = getSettings();
@@ -528,20 +588,27 @@ async function openPopup(mesId) {
 
     // Preselect: text dragged in the chat → else the last run on this message
     let approxNote = '';
-    const selRecent = lastChatSelection && lastChatSelection.mesId === mesId && Date.now() - lastChatSelection.at < 60000;
+    const selRecent = lastChatSelection && lastChatSelection.chatId === c.chatId && lastChatSelection.mesId === mesId
+        && Date.now() - lastChatSelection.time < 60000;
     if (selRecent) {
         const m = mapChatSelection(msg, raw, paras, lastChatSelection);
         if (m) {
             state.a = s.cutMode === 'paragraph' ? paraOf(m.a).start : m.a;
             if (m.b != null && m.b > m.a) state.b = s.cutMode === 'paragraph' ? paraOf(m.b - 1).end : snapToWordEnd(raw, m.b, raw.length);
             if (m.approx) approxNote = '채팅에 번역문이 보이고 있어서, 고른 위치를 문단 단위로 맞췄어요.';
+            if (state.mode === 'replace') {
+                if (state.b == null) state.b = paraOf(state.a).end;
+                else if (s.cutMode !== 'paragraph' && !m.approx) Object.assign(state, dropLoneMarks(raw, state.a, state.b));
+            }
+        } else {
+            approxNote = '드래그한 곳을 원문에서 찾지 못했어요. 아래에서 다시 골라 주세요.';
         }
     }
     const same = lastRun && lastRun.chatId === c.chatId && lastRun.mesId === mesId ? lastRun : null;
     const sameContinue = same?.mode === 'continue' && raw.startsWith(same.kept) && same.kept.length < raw.length;
     const sameReplace = same?.mode === 'replace' && raw.slice(same.a, same.b) === same.text;
-    if (state.a == null && sameContinue) { state.mode = 'continue'; state.a = same.kept.length; }
-    if (state.a == null && sameReplace) { state.mode = 'replace'; state.a = same.a; state.b = same.b; }
+    if (state.a == null && !approxNote && sameContinue) { state.mode = 'continue'; state.a = same.kept.length; }
+    if (state.a == null && !approxNote && sameReplace) { state.mode = 'replace'; state.a = same.a; state.b = same.b; }
     lastChatSelection = null;
 
     // ----- build UI -----
@@ -841,8 +908,13 @@ async function openPopup(mesId) {
         status.textContent = [approxNote, msgText].filter(Boolean).join(' ');
     }
 
-    const scrollToMark = () => textBox.querySelector('.mr-marker, .mr-inline-mark, .mr-picked, .mr-picked-split')
-        ?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    const MARK = '.mr-marker, .mr-inline-mark, .mr-picked, .mr-picked-split';
+    const scrollToMark = () => textBox.querySelector(MARK)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    /** When the popup opens with a spot already picked, show that spot near the top of the text box. */
+    const showMark = () => {
+        const mark = textBox.querySelector(MARK);
+        if (mark) textBox.scrollTop += mark.getBoundingClientRect().top - textBox.getBoundingClientRect().top - 24;
+    };
 
     function setCut(i) {
         if (!Number.isFinite(i)) return;
@@ -882,7 +954,8 @@ async function openPopup(mesId) {
         if (state.mode === 'replace') {
             const e1 = rawFromPoint(rg.endContainer, rg.endOffset);
             const end = e1 ? e1.at : s1.p.end;
-            setRange(snapToWord(raw, s1.at, s1.p.start), snapToWordEnd(raw, end, (e1?.p ?? s1.p).end));
+            const r = dropLoneMarks(raw, snapToWord(raw, s1.at, s1.p.start), snapToWordEnd(raw, end, (e1?.p ?? s1.p).end));
+            setRange(r.a, r.b);
         } else {
             setCut(snapToWord(raw, s1.at, s1.p.start));
         }
@@ -954,9 +1027,17 @@ async function openPopup(mesId) {
             return true;
         },
     });
-    const result = await popup.show();
-    document.removeEventListener('selectionchange', onSelChange);
-    clearTimeout(selTimer);
+    popupOpen = true;
+    let result;
+    try {
+        const shown = popup.show();
+        requestAnimationFrame(showMark);
+        result = await shown;
+    } finally {
+        popupOpen = false;
+        document.removeEventListener('selectionchange', onSelChange);
+        clearTimeout(selTimer);
+    }
     if (result !== c.POPUP_RESULT.AFFIRMATIVE) return;
 
     const direction = await prepareDirection(dirArea.value);
@@ -1976,6 +2057,122 @@ function addWandItem() {
     }, el('div', { class: 'fa-solid fa-scissors extensionsMenuExtensionButton' }), el('span', { text: '중간 리롤' })));
 }
 
+// ---------- open from a drag in the chat ----------
+// Other extensions react to selected text too: some gather or hide every floating button that shows up
+// while text is selected, others clear the selection or stop the event. So with a mouse no button is
+// used: the drag is read on window in the capture phase (before the others) and the popup opens itself.
+// On touch screens a long press selects one word first and the handles are moved afterwards, so there
+// is no "end of the drag" to react to; a button next to the selection is shown there instead.
+const DRAG_MIN = 6; // px; less than this is a click or a double-click
+let drag = null;    // { x, y, sel, changed } while a mouse button is held down
+let touching = false;
+
+function selectionPoints() {
+    const sel = window.getSelection();
+    return sel ? [sel.anchorNode, sel.anchorOffset, sel.focusNode, sel.focusOffset] : [];
+}
+
+/** Whether the popup can open for this message now (checked quietly: a drag may just be for copying). */
+function canOpenFor(mesId) {
+    const chat = ctx().chat;
+    const msg = chat?.[mesId];
+    return !!msg && mesId === chat.length - 1 && !msg.is_user && !msg.is_system && !busy && !popupOpen && !isGenerating();
+}
+
+function openFromSelection(picked) {
+    hideFloat();
+    if (!picked || !canOpenFor(picked.mesId) || picked.chatId !== ctx().chatId) return;
+    lastChatSelection = { ...picked, time: Date.now() };
+    // Closes the menus other extensions show for selected text, so they are not left behind the popup
+    window.getSelection()?.removeAllRanges();
+    openPopup(picked.mesId);
+}
+
+function onDragStart(e) {
+    if (e.pointerType) touching = e.pointerType !== 'mouse';
+    drag = !touching && e.button === 0 ? { x: e.clientX, y: e.clientY, sel: selectionPoints() } : null;
+}
+
+function onDragEnd(e) {
+    const d = drag;
+    drag = null;
+    if (!d || e.altKey || getSettings().dragOpen !== 'auto') return;
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < DRAG_MIN) return;
+    // Dragging a scrollbar or a panel leaves an older selection as it was
+    if (!d.changed && selectionPoints().every((v, i) => v === d.sel[i])) return;
+    const picked = trackChatSelection();
+    if (!picked || !canOpenFor(picked.mesId)) return;
+    setTimeout(() => openFromSelection(picked), 30); // after the click that ends the drag
+}
+
+let floatBtn = null;
+let floatPick = null;
+let floatTimer = 0;
+
+function wantFloat() {
+    const mode = getSettings().dragOpen;
+    return mode === 'button' || (mode === 'auto' && touching);
+}
+
+function hideFloat() {
+    clearTimeout(floatTimer);
+    floatTimer = 0;
+    if (floatBtn) floatBtn.hidden = true;
+}
+
+function placeFloat() {
+    if (!floatBtn || floatBtn.hidden) return;
+    const sel = window.getSelection();
+    if (!sel?.rangeCount || sel.isCollapsed) return;
+    const rects = sel.getRangeAt(0).getClientRects();
+    const r = rects[rects.length - 1] ?? sel.getRangeAt(0).getBoundingClientRect();
+    const w = floatBtn.offsetWidth, h = floatBtn.offsetHeight, pad = 8;
+    const gap = touching ? 30 : 8; // room for the selection handles
+    const top = r.bottom + gap + h + pad > window.innerHeight ? r.top - gap - h : r.bottom + gap;
+    floatBtn.style.top = `${Math.max(pad, Math.min(window.innerHeight - h - pad, top))}px`;
+    floatBtn.style.left = `${Math.max(pad, Math.min(window.innerWidth - w - pad, r.right - w / 2))}px`;
+}
+
+function showFloat(picked) {
+    clearTimeout(floatTimer);
+    floatTimer = 0;
+    floatPick = picked;
+    if (!floatBtn) {
+        floatBtn = el('button', {
+            type: 'button', id: 'mid_reroll_float', class: 'mr-float', title: BTN_TITLE,
+            // Keeps the text selected while the button is pressed
+            onpointerdown: (e) => e.preventDefault(),
+            onmousedown: (e) => e.preventDefault(),
+            onclick: (e) => { e.stopPropagation(); openFromSelection(floatPick); },
+        }, el('i', { class: 'fa-solid fa-scissors' }), el('span', { text: '중간 리롤' }));
+    }
+    if (!floatBtn.isConnected) document.body.append(floatBtn);
+    floatBtn.hidden = false;
+    placeFloat();
+}
+
+let selectionTimer = 0;
+function onChatSelection() {
+    if (drag) drag.changed = true;
+    clearTimeout(selectionTimer);
+    selectionTimer = setTimeout(() => {
+        const picked = trackChatSelection();
+        if (picked && !drag && wantFloat() && canOpenFor(picked.mesId)) return showFloat(picked);
+        // On phones the tap on a button clears the selection first, so the button stays a moment longer
+        if (floatBtn && !floatBtn.hidden && !floatTimer) floatTimer = setTimeout(hideFloat, 700);
+    }, 150);
+}
+
+function watchDrag() {
+    const quietly = (fn) => (e) => { try { fn(e); } catch (err) { console.warn(LOG, err); } };
+    // pointer* and mouse* both: whichever pair arrives first handles the drag, the other finds nothing left to do
+    for (const t of ['pointerdown', 'mousedown']) window.addEventListener(t, quietly(onDragStart), true);
+    for (const t of ['pointerup', 'mouseup']) window.addEventListener(t, quietly(onDragEnd), true);
+    window.addEventListener('pointercancel', () => { drag = null; }, true);
+    window.addEventListener('scroll', quietly(placeFloat), { capture: true, passive: true });
+    document.addEventListener('selectionchange', quietly(onChatSelection));
+}
+
 // ---------- settings panel ----------
 function buildSettings() {
     const s = getSettings();
@@ -2136,6 +2333,8 @@ function buildSettings() {
                 '가볍게 보낼 때 넣을 카드 항목, 월드인포, 앞 대화 개수는 창에서 골라요.'),
             check('announceAsNew', '갈아끼운 뒤 다른 확장에 "새 답변"으로 알리기'),
             el('small', { class: 'mr-note', text: '끄면 연필로 고친 것처럼 "수정됨"으로 알려요. 기억·상태창 확장 대부분은 이것만으로 새 글을 다시 읽어요. 켜면 새 답변에만 도는 기능(답변 점검, 상태 갱신, 자동 재생 등)도 다시 돌아요. 대신 확장에 따라 같은 답변을 한 번 더 처리해서 모델 호출이 늘 수 있어요.' }),
+            field('채팅에서 글을 드래그하면', select('dragOpen', [['auto', '창 바로 열기'], ['button', '✂ 버튼 띄우기'], ['off', '열지 않기']], hideFloat),
+                '마지막 AI 답변에서만 열려요. 복사만 하고 싶을 땐 Alt(맥은 Option)를 누른 채 드래그하세요. 폰에서는 길게 눌러 글을 고르면 ✂ 버튼이 떠요.'),
             field('✂ 버튼 위치', select('buttonPlace', [['bar', '메시지 위 버튼 줄에 바로'], ['menu', '··· 메뉴 안에'], ['both', '둘 다']], addButtons),
                 '버튼이 안 보이면 "버튼 줄에 바로"로 두세요. 마법봉(확장) 메뉴와 /midreroll 로도 열 수 있어요.'),
         ),
@@ -2207,14 +2406,14 @@ function registerCommand() {
         const mesId = Number($(this).closest('.mes').attr('mesid'));
         openPopup(mesId);
     });
-    document.addEventListener('selectionchange', () => { try { trackChatSelection(); } catch { /* ignore */ } });
+    watchDrag();
 
     const onReady = () => {
         addButtons();
         buildSettings();
     };
     c.eventSource.on(c.eventTypes.APP_READY, onReady);
-    c.eventSource.on(c.eventTypes.CHAT_CHANGED, () => { addButtons(); lastRun = null; });
+    c.eventSource.on(c.eventTypes.CHAT_CHANGED, () => { addButtons(); lastRun = null; lastChatSelection = null; hideFloat(); });
     c.eventSource.on(c.eventTypes.CHARACTER_MESSAGE_RENDERED, addButtons);
     c.eventSource.on(c.eventTypes.USER_MESSAGE_RENDERED, addButtons);
     c.eventSource.on(c.eventTypes.MESSAGE_UPDATED, addButtons);

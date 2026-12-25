@@ -5,6 +5,33 @@
     display: none;
 }
 
+/* ---------- button next to selected text (touch screens, or when chosen in the settings) ---------- */
+.mr-float {
+    position: fixed;
+    z-index: 40000;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    padding: 7px 13px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 999px;
+    background: var(--SmartThemeBlurTintColor);
+    color: var(--SmartThemeBodyColor);
+    font-size: 0.9em;
+    line-height: 1.2;
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: manipulation;
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.35);
+}
+
+.mr-float[hidden] {
+    display: none;
+}
+
 /* ---------- popup ---------- */
 .mr-popup {
     display: flex;
