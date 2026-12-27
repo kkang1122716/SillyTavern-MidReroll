@@ -91,7 +91,7 @@ const defaultSettings = Object.freeze({
     resultMode: 'swipe',      // continue result: swipe | overwrite
     replaceResult: 'overwrite', // replace result: overwrite | swipe
     buttonPlace: 'bar',       // bar | menu | both
-    dragOpen: 'auto',         // dragging text in the last reply: auto (open right away) | button | off
+    dragMode: 'alt',          // mouse drag in the last reply: alt (opens with Alt held) | button | auto (opens at once) | off
     apiMode: 'current',       // current | profile | custom
     profileId: '',
     customUrl: '',
@@ -123,6 +123,12 @@ function getSettings() {
     const s = extensionSettings[MODULE];
     // 1.0.x kept one Korean preset list and templates at the top level
     for (const old of ['presets', 'directionTemplate', 'insertNoteTemplate']) delete s[old];
+    // 1.1.0 opened the popup right after a drag by default, which got in the way of highlighters and
+    // copying. Its stored default moves to Alt+drag once; "off" and "button" are kept.
+    if (Object.hasOwn(s, 'dragOpen')) {
+        if (!Object.hasOwn(s, 'dragMode')) s.dragMode = ['off', 'button'].includes(s.dragOpen) ? s.dragOpen : 'alt';
+        delete s.dragOpen;
+    }
     for (const k of Object.keys(defaultSettings)) {
         if (!Object.hasOwn(s, k)) s[k] = structuredClone(defaultSettings[k]);
     }
@@ -140,7 +146,7 @@ function getSettings() {
         if (!Object.hasOwn(s.lightParts, k)) s.lightParts[k] = v;
     }
     if (!['full', 'light'].includes(s.replaceSend)) s.replaceSend = 'full';
-    if (!['auto', 'button', 'off'].includes(s.dragOpen)) s.dragOpen = 'auto';
+    if (!['alt', 'button', 'auto', 'off'].includes(s.dragMode)) s.dragMode = 'alt';
     return s;
 }
 const save = () => ctx().saveSettingsDebounced();
@@ -2058,13 +2064,14 @@ function addWandItem() {
 }
 
 // ---------- open from a drag in the chat ----------
-// Other extensions react to selected text too: some gather or hide every floating button that shows up
-// while text is selected, others clear the selection or stop the event. So with a mouse no button is
-// used: the drag is read on window in the capture phase (before the others) and the popup opens itself.
-// On touch screens a long press selects one word first and the handles are moved afterwards, so there
-// is no "end of the drag" to react to; a button next to the selection is shown there instead.
+// Selected text is not always meant for this popup: people also drag to highlight or copy, and other
+// extensions show their own menus for it. So with a mouse the popup opens only when Alt is held, unless
+// the settings say otherwise. The drag is read on window in the capture phase (before the others),
+// because some extensions stop the event, clear the selection or hide buttons that show up.
+// Touch screens get a button next to the selection: a long press selects one word first and the handles
+// are moved afterwards, so there is no "end of the drag" to react to.
 const DRAG_MIN = 6; // px; less than this is a click or a double-click
-let drag = null;    // { x, y, sel, changed } while a mouse button is held down
+let drag = null;    // { x, y, sel, alt, changed } while a mouse button is held down
 let touching = false;
 
 function selectionPoints() {
@@ -2090,18 +2097,23 @@ function openFromSelection(picked) {
 
 function onDragStart(e) {
     if (e.pointerType) touching = e.pointerType !== 'mouse';
-    drag = !touching && e.button === 0 ? { x: e.clientX, y: e.clientY, sel: selectionPoints() } : null;
+    drag = !touching && e.button === 0 ? { x: e.clientX, y: e.clientY, sel: selectionPoints(), alt: e.altKey } : null;
 }
 
 function onDragEnd(e) {
     const d = drag;
     drag = null;
-    if (!d || e.altKey || getSettings().dragOpen !== 'auto') return;
+    if (!d) return;
+    const mode = getSettings().dragMode;
+    const alt = d.alt || e.altKey; // Alt may be let go a moment before the mouse button
+    if (mode === 'off' || (mode === 'auto' ? alt : !alt)) return;
     if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < DRAG_MIN) return;
     // Dragging a scrollbar or a panel leaves an older selection as it was
     if (!d.changed && selectionPoints().every((v, i) => v === d.sel[i])) return;
     const picked = trackChatSelection();
     if (!picked || !canOpenFor(picked.mesId)) return;
+    // Letting go of Alt on its own would move the focus to the browser's menu
+    if (e.altKey) window.addEventListener('keyup', (k) => { if (k.key === 'Alt') k.preventDefault(); }, { capture: true, once: true });
     setTimeout(() => openFromSelection(picked), 30); // after the click that ends the drag
 }
 
@@ -2110,8 +2122,8 @@ let floatPick = null;
 let floatTimer = 0;
 
 function wantFloat() {
-    const mode = getSettings().dragOpen;
-    return mode === 'button' || (mode === 'auto' && touching);
+    const mode = getSettings().dragMode;
+    return mode === 'button' || (mode !== 'off' && touching);
 }
 
 function hideFloat() {
@@ -2120,17 +2132,44 @@ function hideFloat() {
     if (floatBtn) floatBtn.hidden = true;
 }
 
+/** Another small floating element (a highlighter's colours, a copy menu …) covering this spot, if any. */
+function blockerAt(top, left, w, h) {
+    for (const [fx, fy] of [[0.5, 0.5], [0.05, 0.1], [0.95, 0.1], [0.05, 0.9], [0.95, 0.9]]) {
+        const hit = document.elementsFromPoint?.(left + w * fx, top + h * fy).find((n) => !floatBtn.contains(n));
+        if (!hit || hit.closest('#chat')) continue;
+        for (let n = hit; n && n !== document.body; n = n.parentElement) {
+            if (!/fixed|absolute/.test(getComputedStyle(n).position)) continue;
+            const r = n.getBoundingClientRect();
+            if (r.width * r.height < window.innerWidth * window.innerHeight * 0.25) return r;
+            break; // a big layout box, not a menu
+        }
+    }
+    return null;
+}
+
 function placeFloat() {
     if (!floatBtn || floatBtn.hidden) return;
     const sel = window.getSelection();
     if (!sel?.rangeCount || sel.isCollapsed) return;
-    const rects = sel.getRangeAt(0).getClientRects();
-    const r = rects[rects.length - 1] ?? sel.getRangeAt(0).getBoundingClientRect();
+    const range = sel.getRangeAt(0);
+    const rects = range.getClientRects();
+    const r = rects[rects.length - 1] ?? range.getBoundingClientRect();
     const w = floatBtn.offsetWidth, h = floatBtn.offsetHeight, pad = 8;
+    const maxTop = window.innerHeight - h - pad, maxLeft = window.innerWidth - w - pad;
     const gap = touching ? 30 : 8; // room for the selection handles
-    const top = r.bottom + gap + h + pad > window.innerHeight ? r.top - gap - h : r.bottom + gap;
-    floatBtn.style.top = `${Math.max(pad, Math.min(window.innerHeight - h - pad, top))}px`;
-    floatBtn.style.left = `${Math.max(pad, Math.min(window.innerWidth - w - pad, r.right - w / 2))}px`;
+    let top = r.bottom + gap > maxTop ? r.top - gap - h : r.bottom + gap;
+    top = Math.max(pad, Math.min(maxTop, top));
+    let left = Math.max(pad, Math.min(maxLeft, r.right - w / 2));
+    const hit = touching ? null : blockerAt(top, left, w, h);
+    if (hit) {
+        // Beside that menu if there is room, else under it, else above the selection
+        const mid = hit.top + (hit.height - h) / 2;
+        const spots = [[mid, hit.right + gap], [mid, hit.left - gap - w], [hit.bottom + gap, left], [range.getBoundingClientRect().top - gap - h, left]];
+        const free = spots.find(([t, l]) => t >= pad && t <= maxTop && l >= pad && l <= maxLeft && !blockerAt(t, l, w, h));
+        if (free) [top, left] = free;
+    }
+    floatBtn.style.top = `${top}px`;
+    floatBtn.style.left = `${left}px`;
 }
 
 function showFloat(picked) {
@@ -2143,12 +2182,14 @@ function showFloat(picked) {
             // Keeps the text selected while the button is pressed
             onpointerdown: (e) => e.preventDefault(),
             onmousedown: (e) => e.preventDefault(),
-            onclick: (e) => { e.stopPropagation(); openFromSelection(floatPick); },
+            // The click goes on to the page: other menus for selected text close on it
+            onclick: () => openFromSelection(floatPick),
         }, el('i', { class: 'fa-solid fa-scissors' }), el('span', { text: '중간 리롤' }));
     }
     if (!floatBtn.isConnected) document.body.append(floatBtn);
     floatBtn.hidden = false;
     placeFloat();
+    setTimeout(() => { try { placeFloat(); } catch { /* ignore */ } }, 300); // menus that show up a little later
 }
 
 let selectionTimer = 0;
@@ -2159,7 +2200,7 @@ function onChatSelection() {
         const picked = trackChatSelection();
         if (picked && !drag && wantFloat() && canOpenFor(picked.mesId)) return showFloat(picked);
         // On phones the tap on a button clears the selection first, so the button stays a moment longer
-        if (floatBtn && !floatBtn.hidden && !floatTimer) floatTimer = setTimeout(hideFloat, 700);
+        if (floatBtn && !floatBtn.hidden && !floatTimer) floatTimer = setTimeout(hideFloat, touching ? 700 : 100);
     }, 150);
 }
 
@@ -2333,8 +2374,8 @@ function buildSettings() {
                 '가볍게 보낼 때 넣을 카드 항목, 월드인포, 앞 대화 개수는 창에서 골라요.'),
             check('announceAsNew', '갈아끼운 뒤 다른 확장에 "새 답변"으로 알리기'),
             el('small', { class: 'mr-note', text: '끄면 연필로 고친 것처럼 "수정됨"으로 알려요. 기억·상태창 확장 대부분은 이것만으로 새 글을 다시 읽어요. 켜면 새 답변에만 도는 기능(답변 점검, 상태 갱신, 자동 재생 등)도 다시 돌아요. 대신 확장에 따라 같은 답변을 한 번 더 처리해서 모델 호출이 늘 수 있어요.' }),
-            field('채팅에서 글을 드래그하면', select('dragOpen', [['auto', '창 바로 열기'], ['button', '✂ 버튼 띄우기'], ['off', '열지 않기']], hideFloat),
-                '마지막 AI 답변에서만 열려요. 복사만 하고 싶을 땐 Alt(맥은 Option)를 누른 채 드래그하세요. 폰에서는 길게 눌러 글을 고르면 ✂ 버튼이 떠요.'),
+            field('채팅에서 글을 드래그할 때 (PC)', select('dragMode', [['alt', 'Alt를 누른 채 드래그하면 창 열기'], ['button', '드래그하면 옆에 ✂ 버튼 띄우기'], ['auto', '드래그하면 바로 창 열기'], ['off', '쓰지 않기']], hideFloat),
+                '마지막 AI 답변에서만 돼요. 맥에서는 Alt 대신 Option이에요. 폰에서는 길게 눌러 글을 고르면 ✂ 버튼이 떠요("쓰지 않기"면 안 떠요). "바로 창 열기"는 형광펜이나 복사를 자주 쓰면 불편할 수 있고, 이때는 Alt를 누르면 안 열려요.'),
             field('✂ 버튼 위치', select('buttonPlace', [['bar', '메시지 위 버튼 줄에 바로'], ['menu', '··· 메뉴 안에'], ['both', '둘 다']], addButtons),
                 '버튼이 안 보이면 "버튼 줄에 바로"로 두세요. 마법봉(확장) 메뉴와 /midreroll 로도 열 수 있어요.'),
         ),
