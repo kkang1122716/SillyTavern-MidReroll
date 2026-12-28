@@ -243,6 +243,177 @@ function findAllInRaw(norm, snippet) {
     return hits;
 }
 
+// ---------- code blocks (variable updates, status windows, HTML from display regexes) ----------
+// Display regexes are written for the whole message. Run on one line at a time they either miss
+// (a multi-line <UpdateVariable> block shows as text) or turn a one-line placeholder into a whole
+// HTML page. So the whole message is formatted once, and lines that do not end up as readable text
+// there are folded into one row the user can still pick or open.
+const WIDGET_HTML = /<\s*(?:!doctype|html|head|body|style|script|link|meta|div|table|section|button|details|svg)\b/i;
+const HTML_TAG = /<[a-z!/][^<>]*>/gi;
+const CODE_RANGES = [
+    ['var', /<(updatevariable|update|json_?patch|initvar)>[\s\S]*?<\/\1>/gi],
+    ['var', /<updatevariable>(?![\s\S]*<\/updatevariable>)[\s\S]*$/gi], // cut off before its closing tag
+    ['html', /<statusplaceholderimpl\s*\/?>/gi],
+    ['html', /(```|~~~)[^\n]*\n[\s\S]*?\n[ \t]*\1[ \t]*(?=\n|$)/g, (m) => WIDGET_HTML.test(m)],
+    ['html', /<!doctype html[\s\S]*?(?:<\/html>|$)/gi],
+    ['html', /<html\b[\s\S]*?<\/html>/gi],
+    ['html', /<(style|script)\b[\s\S]*?<\/\1>/gi],
+    ['hidden', /<!--[\s\S]*?-->/g],
+];
+const CODE_LABEL = { var: '변수 업데이트', html: '상태창·HTML', hidden: '채팅에 안 보이는 부분' };
+
+const letters = (t) => String(t).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+
+/** Formatted HTML → its readable text, the text inside HTML/CSS code blocks, and what else it holds. Nothing is loaded or run. */
+function readHtml(html) {
+    const body = new DOMParser().parseFromString(html, 'text/html').body;
+    let code = '';
+    let widget = false;
+    for (const n of body.querySelectorAll('pre, code, style, script, iframe, title')) {
+        if (/^(?:PRE|CODE)$/.test(n.tagName) && !WIDGET_HTML.test(n.textContent)) continue;
+        widget = true;
+        code += n.textContent;
+        n.remove();
+    }
+    return { text: letters(body.textContent), code: letters(code), widget, media: !!body.querySelector('img, video, audio, hr') };
+}
+
+/** Whether most of a line's letters are found in `hay`, tolerating small changes made by regexes or macros. */
+function mostlyIn(key, hay) {
+    if (hay.includes(key)) return true;
+    const size = 6;
+    let hit = 0, all = 0;
+    for (let i = 0; i + size <= key.length; i += size) { all++; if (hay.includes(key.slice(i, i + size))) hit++; }
+    return all > 1 && hit / all >= 0.5;
+}
+
+/** Known code spans in raw text, outermost only. */
+function codeRanges(raw) {
+    const all = [];
+    for (const [kind, re, ok] of CODE_RANGES) {
+        for (const m of raw.matchAll(re)) if (!ok || ok(m[0])) all.push({ kind, start: m.index, end: m.index + m[0].length });
+    }
+    all.sort((x, y) => x.start - y.start || y.end - x.end);
+    const out = [];
+    for (const r of all) if (!out.length || r.start >= out[out.length - 1].end) out.push(r);
+    return out;
+}
+
+/** Groups the lines of a message that are code or hidden in the chat: [{ from, to, start, end, kind, open }]. */
+function findCodeGroups(raw, paras, msg, mesId) {
+    const ranges = codeRanges(raw);
+    const whole = readHtml(fmtText(raw, msg, mesId));
+    // One tag per line: a known range, 'soft' (not readable in the chat), 'neutral' (only marks), or null (story text)
+    const tags = paras.map((p) => {
+        const mine = ranges.filter((r) => r.start < p.end && r.end > p.start);
+        if (mine.length) {
+            let rest = '';
+            let at = p.start;
+            for (const r of mine) { rest += raw.slice(at, Math.max(at, r.start)); at = Math.min(p.end, r.end); }
+            rest += raw.slice(at, p.end);
+            return letters(rest.replace(HTML_TAG, '')) ? null : mine[0];
+        }
+        const key = letters(p.text.replace(HTML_TAG, ''));
+        if (key) return mostlyIn(key, whole.text) ? null : 'soft';
+        if (!p.text.match(HTML_TAG)) return 'neutral';
+        const own = readHtml(fmtText(p.text, msg, mesId));
+        return own.media && !own.widget ? null : 'soft';
+    });
+
+    // Some cards put the whole story inside an HTML page. Then those lines are the story, not a status window.
+    const size = (want) => paras.reduce((n, p, i) => n + (want(tags[i], p) ? letters(p.text).length : 0), 0);
+    const inWidget = (tag, p) => tag === 'soft' && !!letters(p.text.replace(HTML_TAG, '')) && mostlyIn(letters(p.text.replace(HTML_TAG, '')), whole.code);
+    const story = size((tag) => tag === null);
+    const boxed = size(inWidget);
+    if (boxed && story < 0.3 * (story + boxed)) paras.forEach((p, i) => { if (inWidget(tags[i], p)) tags[i] = null; });
+
+    // Brackets, fences and stray short matches between hidden lines belong to them
+    for (let i = 0; i < tags.length; i++) {
+        const weak = (j) => tags[j] === 'neutral' || (tags[j] === null && letters(paras[j].text).length < 6);
+        if (!weak(i)) continue;
+        let j = i;
+        while (j + 1 < tags.length && weak(j + 1)) j++;
+        const before = tags[i - 1] === 'soft', after = tags[j + 1] === 'soft';
+        if (before && after) for (let k = i; k <= j; k++) tags[k] = 'soft';
+        else {
+            const fence = (k) => tags[k] === 'neutral' && /^[\s{}()[\];,`~<>/|]+$/.test(paras[k].text);
+            if (before) for (let k = i; k <= j && fence(k); k++) tags[k] = 'soft';
+            if (after) for (let k = j; k >= i && fence(k); k--) tags[k] = 'soft';
+        }
+        i = j;
+    }
+
+    const groups = [];
+    paras.forEach((p, i) => {
+        const tag = tags[i];
+        if (tag === null || tag === 'neutral') return;
+        const last = groups[groups.length - 1];
+        const g = last && last.tag === tag && last.to === i - 1 ? last : null;
+        if (g) { g.to = i; g.end = p.end; } else groups.push({ tag, kind: tag.kind ?? 'hidden', from: i, to: i, start: p.start, end: p.end, open: false });
+        if (tag === 'soft' && inWidget(tag, p)) groups[groups.length - 1].kind = 'html';
+    });
+    // Tags such as <content> around the story are not worth a row of their own
+    return groups.filter((g) => g.tag !== 'soft' || g.kind === 'html' || letters(raw.slice(g.start, g.end).replace(HTML_TAG, ''))
+        || readHtml(fmtText(raw.slice(g.start, g.end), msg, mesId)).widget);
+}
+
+const escapeText = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/** One line as HTML. Falls back to simple formatting when a display regex would turn it into something else. */
+function lineHtml(text, msg, mesId) {
+    const html = fmtText(text, msg, mesId);
+    const own = readHtml(html);
+    const key = letters(text.replace(HTML_TAG, ''));
+    const grown = own.text.length > key.length * 1.5 + 40;
+    const lost = !!key && !own.media && !mostlyIn(key, own.text);
+    if (!own.widget && !grown && !lost) return html;
+    return escapeText(text)
+        .replace(/"([^"]+)"/g, '<q>"$1"</q>')
+        .replace(/\*+([^*]+)\*+/g, '<em>$1</em>');
+}
+
+/** The folded row that stands for a code block. */
+function codeRow(g, raw, onToggle) {
+    const lines = g.to - g.from + 1;
+    return el('div', { class: 'mr-code-row' },
+        el('i', { class: 'fa-solid fa-code' }),
+        el('span', { class: 'mr-code-name', text: `${CODE_LABEL[g.kind]} (${lines > 1 ? `${lines}줄, ` : ''}${(g.end - g.start).toLocaleString()}자)`, title: raw.slice(g.start, g.end).slice(0, 300) }),
+        el('button', { type: 'button', class: 'mr-link mr-code-btn', text: g.open ? '접기' : '펼치기', onclick: (e) => { e.stopPropagation(); g.open = !g.open; onToggle(); } }));
+}
+
+/** Only the story text: leaves out code blocks. Used for translating, language checks and short excerpts. */
+function storyText(text, msg, mesId) {
+    text = String(text ?? '');
+    const paras = splitParas(text);
+    const groups = findCodeGroups(text, paras, msg, mesId);
+    if (!groups.length) return text;
+    return paras.filter((p, i) => !groups.some((g) => i >= g.from && i <= g.to)).map((p) => p.text).join(paraSeparator(text));
+}
+
+/** Read-only view of a text for the check windows, with code blocks folded. */
+function readOnlyView(text, cls, msg, mesId) {
+    const box = el('div', { class: cls });
+    const paras = splitParas(text);
+    const groups = findCodeGroups(text, paras, msg, mesId);
+    if (!groups.length) {
+        const html = fmtText(text, msg, mesId);
+        if (!readHtml(html).widget) { box.innerHTML = html; return box; }
+    }
+    const draw = () => {
+        const nodes = [];
+        for (let i = 0; i < paras.length; i++) {
+            const g = groups.find((x) => x.from === i);
+            if (!g) { nodes.push(el('div', { class: 'mr-line', html: lineHtml(paras[i].text, msg, mesId) })); continue; }
+            nodes.push(codeRow(g, text, draw));
+            if (g.open) nodes.push(el('div', { class: 'mr-code-line', text: text.slice(g.start, g.end) }));
+            i = g.to;
+        }
+        box.replaceChildren(...nodes);
+    };
+    draw();
+    return box;
+}
+
 function paraSeparator(raw) {
     return /\n[ \t]*\n/.test(raw) ? '\n\n' : '\n';
 }
@@ -590,6 +761,12 @@ async function openPopup(mesId) {
         showTr: false,
         tr: null,             // translated paragraphs
     };
+    const groups = findCodeGroups(raw, paras, msg, mesId);
+    const isCode = paras.map((p, i) => groups.some((g) => i >= g.from && i <= g.to));
+    /** Opens a folded code block when the picked spot is inside it. */
+    const openPicked = () => {
+        for (const g of groups) if ([state.a, state.mode === 'replace' ? state.b : null].some((i) => i != null && i > g.start && i < g.end)) g.open = true;
+    };
     const paraOf = (i) => paras.find((p) => i >= p.start && i < p.end) ?? paras.find((p) => p.start >= i) ?? paras[paras.length - 1];
 
     // Preselect: text dragged in the chat → else the last run on this message
@@ -616,6 +793,7 @@ async function openPopup(mesId) {
     if (state.a == null && !approxNote && sameContinue) { state.mode = 'continue'; state.a = same.kept.length; }
     if (state.a == null && !approxNote && sameReplace) { state.mode = 'replace'; state.a = same.a; state.b = same.b; }
     lastChatSelection = null;
+    openPicked();
 
     // ----- build UI -----
     const textBox = el('div', { class: 'mr-text' });
@@ -642,7 +820,10 @@ async function openPopup(mesId) {
                 trBtn.disabled = true;
                 status.textContent = '번역하는 중…';
                 try {
-                    state.tr = await translateParas(paras.map((p) => p.text), s.trLang);
+                    const story = paras.map((p, i) => i).filter((i) => !isCode[i]);
+                    const done = story.length ? await translateParas(story.map((i) => paras[i].text), s.trLang) : [];
+                    state.tr = [];
+                    story.forEach((i, n) => { state.tr[i] = done[n]; });
                 } catch (e) {
                     console.error(LOG, e);
                     toastr.error(String(e?.message || e), '번역 실패');
@@ -835,6 +1016,10 @@ async function openPopup(mesId) {
     );
 
     const plain = (t) => t.replace(/\*/g, '');
+    const htmlMemo = [];
+    const htmlOf = (i) => (htmlMemo[i] ??= lineHtml(paras[i].text, msg, mesId));
+    /** The line or code block a row in the text box stands for. */
+    const unitOf = (blockEl) => (blockEl.dataset.g != null ? groups[Number(blockEl.dataset.g)] : paras[Number(blockEl.dataset.i)]);
 
     function render() {
         const replace = state.mode === 'replace';
@@ -845,31 +1030,49 @@ async function openPopup(mesId) {
         const partCls = replace ? 'mr-picked-inline' : 'mr-cut-inline';
         const nodes = [];
         let markerPlaced = false;
-        paras.forEach((p, i) => {
-            const block = el('div', { class: 'mr-para', 'data-i': i });
+        const placeMarker = () => {
+            if (replace || markerPlaced) return;
+            nodes.push(el('div', { class: 'mr-marker' }, el('span', { text: '✂ 여기서부터 새로 써요' })));
+            markerPlaced = true;
+        };
+        const drawLine = (p, i) => {
+            const code = isCode[i];
+            const block = el('div', { class: `mr-para${code ? ' mr-code-line' : ''}`, 'data-i': i });
+            const show = code ? (t) => t : plain;
+            const whole = () => { if (code) block.textContent = p.text; else block.innerHTML = htmlOf(i); };
             if (!has || p.end <= ra || p.start >= rb) {
-                block.innerHTML = fmtText(p.text, msg, mesId);
+                whole();
             } else if (p.start >= ra && p.end <= rb) {
                 block.classList.add(fullCls);
-                block.innerHTML = fmtText(p.text, msg, mesId);
-                if (!replace && !markerPlaced) {
-                    nodes.push(el('div', { class: 'mr-marker' }, el('span', { text: '✂ 여기서부터 새로 써요' })));
-                    markerPlaced = true;
-                }
+                whole();
+                placeMarker();
             } else {
                 const from = Math.max(0, ra - p.start), to = Math.min(p.text.length, rb - p.start);
                 block.classList.add(replace ? 'mr-picked-split' : 'mr-split');
                 block.append(
-                    el('span', { text: plain(p.text.slice(0, from)) }),
-                    !replace && from > 0 ? el('span', { class: 'mr-inline-mark' }) : null,
-                    el('span', { class: partCls, text: plain(p.text.slice(from, to)) }),
-                    el('span', { text: plain(p.text.slice(to)) }),
+                    el('span', { text: show(p.text.slice(0, from)) }),
+                    !replace && from > 0 ? el('span', { class: 'mr-inline-mark' }) : '',
+                    el('span', { class: partCls, text: show(p.text.slice(from, to)) }),
+                    el('span', { text: show(p.text.slice(to)) }),
                 );
                 if (!replace) markerPlaced = true;
             }
-            if (state.showTr && state.tr?.[i]) block.append(el('div', { class: 'mr-tr', text: plain(state.tr[i]) }));
+            if (!code && state.showTr && state.tr?.[i]) block.append(el('div', { class: 'mr-tr', text: plain(state.tr[i]) }));
             nodes.push(block);
-        });
+        };
+        for (let i = 0; i < paras.length; i++) {
+            const gi = groups.findIndex((g) => g.from === i);
+            if (gi < 0) { drawLine(paras[i], i); continue; }
+            const g = groups[gi];
+            const block = el('div', { class: 'mr-para mr-code', 'data-g': gi }, codeRow(g, raw, render));
+            if (has && g.end > ra && g.start < rb) {
+                if (g.start >= ra && g.end <= rb) { block.classList.add(fullCls); placeMarker(); }
+                else block.classList.add(replace ? 'mr-picked-split' : 'mr-split');
+            }
+            nodes.push(block);
+            if (g.open) for (let k = g.from; k <= g.to; k++) drawLine(paras[k], k);
+            i = g.to;
+        }
         textBox.replaceChildren(...nodes);
         textBox.classList.toggle('mr-mode-paragraph', s.cutMode === 'paragraph');
 
@@ -928,6 +1131,7 @@ async function openPopup(mesId) {
         if (i >= raw.trimEnd().length) return toastr.info('맨 끝이라 다시 쓸 부분이 없어요.');
         state.a = i;
         approxNote = '';
+        openPicked();
         render();
         scrollToMark();
     }
@@ -938,16 +1142,18 @@ async function openPopup(mesId) {
         state.a = a;
         state.b = b;
         approxNote = '';
+        openPicked();
         render();
     }
 
     /** Raw offset for a DOM point inside a paragraph block (null if it falls on a translation line). */
-    function rawFromPoint(node, offset) {
+    function rawFromPoint(node, offset, atEnd = false) {
         const nodeEl = node.nodeType === 1 ? node : node.parentElement;
         if (nodeEl?.closest('.mr-tr')) return null;
         const blockEl = nodeEl?.closest('.mr-para');
         if (!blockEl || !textBox.contains(blockEl)) return null;
-        const p = paras[Number(blockEl.dataset.i)];
+        const p = unitOf(blockEl);
+        if (blockEl.dataset.g != null) return { p, at: atEnd ? p.end : p.start };
         const r = document.createRange();
         r.selectNodeContents(blockEl);
         try { r.setEnd(node, offset); } catch { return null; }
@@ -958,7 +1164,7 @@ async function openPopup(mesId) {
         const s1 = rawFromPoint(rg.startContainer, rg.startOffset);
         if (!s1) return false;
         if (state.mode === 'replace') {
-            const e1 = rawFromPoint(rg.endContainer, rg.endOffset);
+            const e1 = rawFromPoint(rg.endContainer, rg.endOffset, true);
             const end = e1 ? e1.at : s1.p.end;
             const r = dropLoneMarks(raw, snapToWord(raw, s1.at, s1.p.start), snapToWordEnd(raw, end, (e1?.p ?? s1.p).end));
             setRange(r.a, r.b);
@@ -973,7 +1179,7 @@ async function openPopup(mesId) {
         const { a, b } = state;
         if (a == null || b == null || b <= a) return setRange(p.start, p.end);
         const inside = p.start >= a && p.end <= b;
-        if (inside && paraOf(a) === p && paraOf(b - 1) === p) { // only this one picked → unpick
+        if (inside && paraOf(a).start === p.start && paraOf(b - 1).end === p.end) { // only this one picked → unpick
             state.a = null; state.b = null; render(); return;
         }
         if (inside) return setRange(p.start, p.end);
@@ -995,7 +1201,7 @@ async function openPopup(mesId) {
             const hit = node ? rawFromPoint(node, off) : null;
             if (hit) return setCut(snapToWord(raw, hit.at, hit.p.start));
         }
-        clickParagraph(paras[Number(blockEl.dataset.i)]);
+        clickParagraph(unitOf(blockEl));
     });
 
     // Touch devices: long-press selection does not fire click
@@ -1410,7 +1616,7 @@ async function runRewrite({ mesId, cut, insert, direction, rawDirection, insertM
 
     // 6) Optional check window (with translation) for the newly written part
     const newPart = finalText.slice(kept.length).trim();
-    const wantReview = s.reviewContinue === 'always' || (s.reviewContinue === 'foreign' && !isLang(newPart, s.trLang));
+    const wantReview = s.reviewContinue === 'always' || (s.reviewContinue === 'foreign' && !isLang(storyText(newPart, m, mesId), s.trLang));
     if (!wantReview || !newPart) return;
     const choice = await reviewContinue({ msg: m, mesId, kept, newPart });
     if (choice === 'keep') return;
@@ -1435,7 +1641,7 @@ function translationBlock(getText, { auto = false, label = '번역 보기' } = {
     let lastSrc = null;
     const run = async () => {
         const src = getText();
-        if (!src.trim()) return;
+        if (!src.trim()) return toastr.info('번역할 글이 없어요. (코드만 있어요)');
         if (lastSrc === src && out.style.display !== 'none') { out.style.display = 'none'; btn.classList.remove('active'); return; }
         btn.disabled = true;
         out.style.display = '';
@@ -1458,12 +1664,14 @@ function translationBlock(getText, { auto = false, label = '번역 보기' } = {
 async function reviewContinue({ msg, mesId, kept, newPart }) {
     const c = ctx();
     const s = getSettings();
-    const tail = kept.length > 160 ? '…' + kept.slice(-160) : kept;
-    const tr = translationBlock(() => newPart, { auto: s.autoTranslateResult && !isLang(newPart, s.trLang) });
+    const keptStory = storyText(kept, msg, mesId);
+    const tail = keptStory.length > 160 ? '…' + keptStory.slice(-160) : keptStory;
+    const newStory = storyText(newPart, msg, mesId);
+    const tr = translationBlock(() => newStory, { auto: s.autoTranslateResult && !isLang(newStory, s.trLang) });
     const root = el('div', { class: 'mr-popup' },
         el('div', { class: 'mr-title' }, el('i', { class: 'fa-solid fa-scissors' }), ' 새로 쓴 부분 확인'),
         el('div', { class: 'mr-ctx', text: tail }),
-        el('div', { class: 'mr-new-block', html: fmtText(newPart, msg, mesId) }),
+        readOnlyView(newPart, 'mr-new-block', msg, mesId),
         el('div', { class: 'mr-row' }, el('span', { class: 'mr-small', text: '번역은 이 창에서만 보여요. 채팅에는 원문이 그대로 남아요.' }), tr.btn),
         tr.out,
     );
@@ -1727,7 +1935,7 @@ async function runReplace({ mesId, a, b, direction, rawDirection, resultMode, li
     for (;;) {
         busy = true;
         try {
-            candidate = cleanReplacement(await generateReplacement(instr, { mesId, light }), before, after);
+            candidate = cleanReplacement(await generateReplacement(instr, { mesId, light }), core, before, after);
         } catch (err) {
             console.error(LOG, err);
             if (err?.name !== 'AbortError') toastr.error(String(err?.message || err), '부분 갈아끼우기 실패');
@@ -1766,12 +1974,12 @@ async function runReplace({ mesId, a, b, direction, rawDirection, resultMode, li
 }
 
 /** Strips tags, fences and echoed context the model may wrap around the new passage. */
-function cleanReplacement(text, before, after) {
+function cleanReplacement(text, passage, before, after) {
     let t = String(text ?? '').trim();
     const m = t.match(/<passage>([\s\S]*?)(?:<\/passage>|$)/i);
     if (m) t = m[1];
     t = t.replace(/<\/?(?:passage|before|after)>/gi, '').trim();
-    const fence = t.match(/^```[\w-]*\n([\s\S]*?)\n```$/);
+    const fence = !passage.startsWith('```') && t.match(/^```[\w-]*\n([\s\S]*?)\n```$/);
     if (fence) t = fence[1].trim();
     // Model echoed the surrounding text
     const bt = before.trimEnd().slice(-60);
@@ -1822,18 +2030,18 @@ async function reviewReplace({ msg, mesId, before, passage, after, candidate }) 
     newArea.value = candidate;
     const fit = () => { newArea.style.height = 'auto'; newArea.style.height = Math.min(window.innerHeight * 0.45, newArea.scrollHeight + 4) + 'px'; };
     newArea.addEventListener('input', fit);
-    const foreign = !isLang(candidate, s.trLang);
-    const trNew = translationBlock(() => newArea.value, { auto: s.autoTranslateResult && foreign, label: '새 글 번역' });
-    const trOld = translationBlock(() => passage, { label: '원래 글 번역' });
-    const bTail = before.trimEnd();
-    const aHead = after.trimStart();
+    const foreign = !isLang(storyText(candidate, msg, mesId), s.trLang);
+    const trNew = translationBlock(() => storyText(newArea.value, msg, mesId), { auto: s.autoTranslateResult && foreign, label: '새 글 번역' });
+    const trOld = translationBlock(() => storyText(passage, msg, mesId), { label: '원래 글 번역' });
+    const bTail = storyText(before, msg, mesId).trimEnd();
+    const aHead = storyText(after, msg, mesId).trimStart();
     const root = el('div', { class: 'mr-popup' },
         el('div', { class: 'mr-title' }, el('i', { class: 'fa-solid fa-right-left' }), ' 바꿀 내용 확인'),
         bTail ? el('div', { class: 'mr-ctx', text: bTail.length > 140 ? '…' + bTail.slice(-140) : bTail }) : null,
         el('div', { class: 'mr-cmp' },
             el('div', { class: 'mr-cmp-col mr-old' },
                 el('div', { class: 'mr-row' }, el('span', { class: 'mr-cmp-label', text: '원래' }), trOld.btn),
-                el('div', { class: 'mr-old-text', html: fmtText(passage, msg, mesId) }),
+                readOnlyView(passage, 'mr-old-text', msg, mesId),
                 trOld.out),
             el('div', { class: 'mr-cmp-col mr-new' },
                 el('div', { class: 'mr-row' }, el('span', { class: 'mr-cmp-label', text: '새로 (직접 고쳐도 돼요)' }), trNew.btn),
